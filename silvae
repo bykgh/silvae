@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+# silvae —— worktree 工作流唯一入口（把各子命令脚本收敛成一组子命令）
+#   silvae new [--customer 客户] [--all] [--no-fetch] [--dry-run] [--yes] <任务> [单元...]
+#                                       建开发检出（--all 建全部单元；默认 fetch 失败即失败；客户基线由策略登记）
+#   silvae mrg <任务> <目标> [--branch 名] [--pick 完整SHA]... [--allow-test-exception|--confirm-production] [单元...]
+#                                       建合并沙盘/合并分支（不提交）；确认参数必选其一；--branch 建 MR 合并分支（test 类目标不再要求例外参数）
+#   silvae resync <test|develop|pre> [单元...] [--all --yes] [--dry-run]
+#                                       主基线 → 测试类分支整体回灌工作区（分支 sync/<基线>-to-<目标>-<YYYYMMDD>，只合并/暂存）
+#   silvae sync <任务> [单元...]         把基线合进开发分支（默认任务=main/master，客户任务=登记基线）
+#   silvae status                       总览
+#   silvae done <任务> [--yes]          清理（构建产物可放行，本地状态分类保护）
+#   silvae unlock <任务> [--yes]        解除残锁；活锁拒绝，无 PID 旧锁需 --yes
+#   silvae re-pin <任务>                人工核对后重钉客户策略指纹（防漂移逃生门）
+#   silvae backfill <任务> <目标> [--unit 单元] [--pick 完整SHA]  回填只暂存，不自动提交
+#   silvae find [--unit 单元] <关键词...>  按关键词定位影响仓；--unit 可重复以限制扫描范围
+#   silvae fetch [--customer 客户] [--no-local] <单元...>  拉最新基线并 ff 快进本地（--no-local 只更新引用）；客户模式必须显式指定单元
+#   silvae preflight <任务> <目标>     固定 SHA 预检；不改工作树/本地分支，失败返回非零
+#   silvae where [目录]                 诊断"当前在哪"（是否 worktree / 分支 / 脏；退出码 0 正常 / 2 目录不存在 / 3 不是 git 仓且不在 worker/工作区）
+#   silvae init [--check] [--agents claude,codex,opencode]
+#                                       初始化/体检：配置骨架 + 命令软链 + 所选 agent 的 skill/规则安装（默认 claude）
+#   AI 引导安装：把本仓库交给 coding agent，按仓库根目录 AI-INSTALL.md 执行
+#   silvae adopt [--customer 客户] [--dry-run] <任务> <源目录>  迁移特性分支（源目录只读）
+#   silvae units                        列出所有单元
+#   silvae ports                        看端口分配
+#   silvae help
+set -uo pipefail
+
+# 解析软链（~/.local/bin/silvae 是软链，要指回真实脚本目录）
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  case "$src" in /*) ;; *) src="$dir/$src";; esac
+done
+HERE="$(cd -P "$(dirname "$src")" && pwd)"
+
+usage() {
+  awk 'NR>2 && /^#/ { sub(/^# ?/,""); print; next } NR>2 { exit }' "${BASH_SOURCE[0]}"
+  echo "子命令详情: silvae <子命令> --help"
+}
+
+ask_dir() {  # $1=提示 $2=当前值 → 交互时带默认提问，非交互（如测试/管道）直接用当前值
+  local p="$1" cur="$2" v=""
+  if [ -t 0 ]; then printf '%s [%s]: ' "$p" "$cur" >&2; IFS= read -r v || v=""; fi
+  printf '%s' "${v:-$cur}"
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  new)      exec "$HERE/silvae-new.sh" "$@";;
+  mrg|merge) exec "$HERE/silvae-mrg.sh" "$@";;
+  resync|回灌) exec "$HERE/silvae-resync.sh" "$@";;
+  sync)     exec "$HERE/silvae-sync.sh" "$@";;
+  status|st) exec "$HERE/silvae-status.sh" "$@";;
+  done|rm)  exec "$HERE/silvae-done.sh" "$@";;
+  unlock)   exec "$HERE/silvae-unlock.sh" "$@";;
+  re-pin|repin) exec "$HERE/silvae-repin.sh" "$@";;
+  backfill|bf) exec "$HERE/silvae-backfill.sh" "$@";;
+  find|grep)
+    source "$HERE/silvae.lib.sh"
+    UNITS=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --unit) [ $# -ge 2 ] || { echo "--unit 缺少参数" >&2; exit 1; }; silvae_unit_exists "$2" || { echo "单元不存在: $2" >&2; exit 1; }; UNITS+=("$2"); shift 2;;
+        --) shift; break;;
+        -*) echo "未知选项 $1（关键词以 - 开头时先用 --）" >&2; exit 1;;
+        *) break;;
+      esac
+    done
+    [ $# -gt 0 ] || { echo "用法: silvae find [--unit <单元>]... <关键词...>（多个词 OR 匹配）" >&2; exit 1; }
+    if [ "${#UNITS[@]}" -eq 0 ]; then
+      units_text="$(silvae_dispatchable_units)" || exit 1
+      while IFS= read -r u; do [ -n "$u" ] && UNITS+=("$u"); done <<< "$units_text"
+    fi
+    pat="$(printf '%s|' "$@")"; pat="${pat%|}"
+    found=0
+    for u in "${UNITS[@]}"; do
+      files="$(grep -rIlE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target \
+                --exclude-dir=build --exclude-dir=dist --exclude-dir=.idea --exclude-dir=.vscode \
+                -e "$pat" "$WORKER_DIR/$u" 2>/dev/null)"
+      [ -n "$files" ] || continue
+      n="$(printf '%s\n' "$files" | wc -l | tr -d ' ')"
+      printf '%-42s %s 个文件\n' "$u" "$n"
+      printf '%s\n' "$files" | head -2 | sed "s|^$WORKER_DIR/$u/|      |"
+      found=$((found+1))
+    done
+    if [ "$found" = 0 ]; then
+      echo "  没有命中；换个更具体的标识符（接口名/字段名/工单号）试试" >&2
+      exit 2
+    fi
+    exit 0
+    ;;
+  fetch|拉取)
+    source "$HERE/silvae.lib.sh"
+    CUSTOMER="-"; NO_LOCAL=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --customer) [ $# -ge 2 ] || { echo "--customer 缺少参数" >&2; exit 1; }; CUSTOMER="$2"; shift 2;;
+        --no-local) NO_LOCAL=1; shift;;
+        -*) echo "未知选项 $1" >&2; exit 1;;
+        *) break;;
+      esac
+    done
+    silvae_validate_customer "$CUSTOMER" || { echo "非法客户标识 $CUSTOMER" >&2; exit 1; }
+    if [ $# -eq 0 ]; then
+      [ "$CUSTOMER" = - ] || { echo "客户 fetch 必须显式指定单元" >&2; exit 1; }
+      set -- $(silvae_dispatchable_units)
+    fi
+    fail=0
+    for u in "$@"; do
+      silvae_unit_exists "$u" || { printf '  %-40s 单元不存在或路径非法\n' "$u"; fail=1; continue; }
+      if [ "$CUSTOMER" = - ]; then b="$(base_of "$u")"; silvae_base_is_legal "$b" || { printf '  %-40s 非法基线 %s\n' "$u" "$b"; fail=1; continue; }
+      else b="$(silvae_policy_base_for "$u" "$CUSTOMER")" || { printf '  %-40s 未登记客户 %s 策略\n' "$u" "$CUSTOMER"; fail=1; continue; }; fi
+      if ! g "$WORKER_DIR/$u" fetch --quiet origin "$b" 2>/dev/null; then
+        printf '  %-40s origin/%s 失败\n' "$u" "$b"; fail=1; continue
+      fi
+      if [ "$NO_LOCAL" = 1 ]; then printf '  %-40s origin/%s ok（--no-local，本地未动）\n' "$u" "$b"; continue; fi
+      # 顺手把 worker 的本地基线快进到 origin/<b>：只做 ff-only，脏/分叉/detached 一律不动
+      cur="$(g "$WORKER_DIR/$u" symbolic-ref --short HEAD 2>/dev/null || true)"
+      if [ "$cur" != "$b" ]; then
+        printf '  %-40s origin/%s ok（本地在 %s，未动）\n' "$u" "$b" "${cur:-detached}"; continue
+      fi
+      if [ -n "$(g "$WORKER_DIR/$u" status --porcelain -uno)" ]; then
+        printf '  %-40s origin/%s ok（本地有已跟踪改动，未动）\n' "$u" "$b"; continue
+      fi
+      if git -C "$WORKER_DIR/$u" merge --ff-only --quiet "origin/$b" >/dev/null 2>&1; then
+        printf '  %-40s origin/%s ok，本地已快进\n' "$u" "$b"
+      else
+        printf '  %-40s origin/%s ok（本地分叉或被占，未动）\n' "$u" "$b"
+      fi
+    done
+    exit "$fail";;
+  preflight|预检)
+    exec "$HERE/silvae-preflight.sh" "$@";;
+  where|诊断)
+    source "$HERE/silvae.lib.sh"
+    silvae_where "${1:-$PWD}";;
+  adopt|迁移)
+    exec "$HERE/silvae-adopt.sh" "$@";;
+  units|ls) exec "$HERE/silvae-new.sh" --units "$@";;
+  ports)
+    source "$HERE/silvae.lib.sh"
+    reg="$WORKTREE_DIR/.ports"
+    [ -f "$reg" ] || { echo "(还没有分配过端口)"; exit 0; }
+    awk -F'\t' -v b="${PORT_BASE:-5173}" -v s="${PORT_STEP:-100}" '{printf "  %-24s PORT=%d\n",$1,b+$2*s}' "$reg"
+    ;;
+  init|onboard)
+    SILVAE_INIT_MODE=1
+    INIT_CHECK=0
+    AGENTS="claude"
+    source "$HERE/silvae.lib.sh"
+    for a in "$@"; do
+      case "$a" in
+        --check) INIT_CHECK=1;;
+        --help|-h) echo "用法: silvae init [--check] [--agents claude,codex,opencode]（AI 引导安装见 AI-INSTALL.md）"; exit 0;;
+        --agents)
+          # 参数值在下一个位置（--agents codex,opencode）
+          INIT_AGENTS_NEXT=1;;
+        *)
+          if [ "${INIT_AGENTS_NEXT:-0}" = 1 ]; then
+            AGENTS="$a"; INIT_AGENTS_NEXT=0
+          else
+            red "未知参数: $a"; usage; exit 1
+          fi;;
+      esac
+    done
+    # 校验 agent 列表
+    _agent_list=""
+    IFS=',' read -r -a _agent_arr <<< "$AGENTS"
+    for _a in "${_agent_arr[@]}"; do
+      case "$_a" in
+        claude|codex|opencode) _agent_list="$_agent_list $_a";;
+        *) red "未知 agent: ${_a}（可选: claude, codex, opencode）"; exit 1;;
+      esac
+    done
+    AGENTS="$_agent_list"
+    : "${WORKER_DIR:=$HOME/silvae/worker}" "${WORKTREE_DIR:=$HOME/silvae/worktrees}"
+    hr
+    if [ "$INIT_CHECK" = 1 ]; then echo "silvae 环境体检（只报告，不写入）"; else echo "silvae 初始化（幂等：已就位的跳过，悬空软链重写，不覆盖用户文件）"; fi
+    hr
+    FAIL=0
+    bv="${BASH_VERSINFO[0]:-0}"
+    if [ "$bv" -ge 4 ]; then echo "✓ bash $bv"; else red "✗ bash $bv 过旧（需 4+；macOS 先 brew install bash）"; FAIL=1; fi
+    gv="$(git --version 2>/dev/null | awk '{print $3}')"
+    gm="$(printf '%s' "$gv" | awk -F. '{print $2}')"; gm="${gm:-0}"
+    if [ "$gm" -ge 38 ]; then echo "✓ git $gv"; else red "✗ git $gv 过旧（preflight 需 2.38+ 的 merge-tree --write-tree）"; FAIL=1; fi
+    if [ "$INIT_CHECK" = 0 ]; then mkdir -p "$HOME/.config/silvae"; fi
+    cfg="$HOME/.config/silvae/config.sh"
+    if [ -L "$cfg" ]; then red "✗ 拒绝写入符号链接: $cfg"; FAIL=1
+    elif [ -f "$cfg" ]; then
+      if ( source "$cfg" ) 2>/dev/null; then echo "✓ 配置已就位且可加载: ${cfg}（跳过，不覆盖）"; else red "✗ 配置存在但加载失败: ${cfg}——请修复或删除后重跑"; FAIL=1; fi
+    elif [ "$INIT_CHECK" = 1 ]; then
+      red "✗ 缺配置: ${cfg}（去掉 --check 重跑 init 生成）"; FAIL=1
+    else
+      worker_v="$(ask_dir "worker 目录" "$WORKER_DIR")"
+      wt_v="$(ask_dir "工作区目录" "$WORKTREE_DIR")"
+      if printf '%s' "$worker_v" "$wt_v" | grep -qE '\$|`|"'; then
+        red "✗ 目录值含非法字符（美元符、反引号、双引号）——请改用普通路径"; FAIL=1
+      fi
+      if [ "$FAIL" = 0 ]; then
+        cfg_tmp="$(mktemp "${cfg}.tmp.XXXXXX")" && {
+          echo '# 由 silvae init 生成（可手工编辑；分层：内置默认 < 本文件 < 环境变量）'
+          printf 'WORKER_DIR=${WORKER_DIR:-%q}\n' "$worker_v"
+          printf 'WORKTREE_DIR=${WORKTREE_DIR:-%q}\n' "$wt_v"
+          if [ -n "${SILVAE_FULL_GROUPS:-}" ]; then printf 'SILVAE_FULL_GROUPS=${SILVAE_FULL_GROUPS:-%q}\n' "$SILVAE_FULL_GROUPS"; fi
+          # 策略文件还不存在时不写进配置：写进去会让之后所有命令都拒绝运行（init 自举后应仍是可用的无策略模式）
+          if [ -n "${SILVAE_POLICY_FILE:-}" ] && [ -f "${SILVAE_POLICY_FILE}" ]; then printf 'SILVAE_POLICY_FILE=${SILVAE_POLICY_FILE:-%q}\n' "$SILVAE_POLICY_FILE"; fi
+          :
+        } > "$cfg_tmp" && mv "$cfg_tmp" "$cfg" || { rm -f "$cfg_tmp" 2>/dev/null; red "  配置写入失败: $cfg"; FAIL=1; }
+        if [ "$FAIL" = 0 ] && [ -f "$cfg" ] && ( source "$cfg" ) 2>/dev/null; then
+          green "  已生成配置: ${cfg}（source 试载通过）"
+        elif [ "$FAIL" = 0 ]; then
+          red "  配置生成异常: $cfg"; FAIL=1
+        fi
+        if [ "$FAIL" = 0 ] && [ -n "${SILVAE_POLICY_FILE:-}" ] && [ ! -f "${SILVAE_POLICY_FILE}" ]; then
+          yellow "  客户策略文件还不存在，没有写进配置；需要客户交付流程时，创建文件后在配置里加一行:"
+          echo "    SILVAE_POLICY_FILE=$(printf '%q' "$SILVAE_POLICY_FILE")"
+        fi
+      fi
+    fi
+    # 只看配置文件本身指向的策略文件（先清掉环境变量，避免把本次 init 的环境误当成配置内容）
+    if [ -f "$cfg" ]; then
+      cfg_policy="$( SILVAE_POLICY_FILE=""; source "$cfg" 2>/dev/null; printf '%s' "${SILVAE_POLICY_FILE:-}" )"
+      if [ -n "$cfg_policy" ] && [ ! -f "$cfg_policy" ]; then
+        red "✗ 配置指定的客户策略文件不存在: ${cfg_policy}（除 init 外的命令都会因此拒绝运行；请补上文件，或删掉配置里的这一行）"; FAIL=1
+      fi
+    fi
+    if [ "$INIT_CHECK" = 0 ]; then
+      mkdir -p "$HOME/.local/bin"
+      for _a in $AGENTS; do
+        case "$_a" in
+          claude)   mkdir -p "$HOME/.claude/skills" "$HOME/.claude/rules";;
+          codex)    mkdir -p "$HOME/.codex/skills";;
+          opencode) mkdir -p "$HOME/.config/opencode/skills";;
+        esac
+      done
+    fi
+    if [ "$SILVAE_WINDOWS" = 1 ]; then
+      silvae_ensure_win_install "$HOME/.local/bin/silvae" "$HERE/silvae" "命令" "$INIT_CHECK" wrapper
+    else
+      silvae_ensure_link "$HOME/.local/bin/silvae" "$HERE/silvae" "$HERE/silvae" "命令" "$INIT_CHECK" file
+    fi
+    case "$SILVAE_LINK_RESULT" in
+      fail) FAIL=1;;
+      plain) yellow "! ~/.local/bin/silvae 是普通文件而不是软链，保持不动（这种安装方式不会随仓库更新）";;
+    esac
+    rule_src="$HERE/agent-rule.md"
+    if [ ! -s "$rule_src" ]; then
+      red "✗ 仓库缺少 agent-rule.md 或它为空，安装源不完整: ${HERE}"; FAIL=1
+    fi
+    for _a in $AGENTS; do
+      _skill_dir="$(silvae_agent_skill_dir "$_a")"
+      _rule_path="$(silvae_agent_rule_path "$_a")"
+      echo "── agent: ${_a} ──"
+      if [ "$SILVAE_WINDOWS" = 1 ]; then
+        silvae_ensure_win_install "$_skill_dir" "$HERE" "agent skill" "$INIT_CHECK" junction
+      else
+        silvae_ensure_link "$_skill_dir" "$HERE" "$HERE" "agent skill" "$INIT_CHECK" dir
+      fi
+      case "$SILVAE_LINK_RESULT" in
+        fail) FAIL=1;;
+        plain) yellow "! ${_skill_dir} 不是软链，保持不动";;
+      esac
+      if [ "$_a" = claude ]; then
+        # Claude Code 有独立 rules 目录，规则文件走软链/Windows 托管拷贝
+        if [ "$SILVAE_WINDOWS" = 1 ]; then
+          silvae_ensure_win_install "$_rule_path" "$rule_src" "agent rules" "$INIT_CHECK" copy
+        else
+          silvae_ensure_link "$_rule_path" "$rule_src" "$rule_src" "agent rules" "$INIT_CHECK" file
+        fi
+        case "$SILVAE_LINK_RESULT" in
+          fail) FAIL=1;;
+          plain)
+            if [ "$SILVAE_WINDOWS" = 1 ]; then
+              yellow "! agent rules 文件不是 silvae 托管拷贝，不覆盖（手工版本或未登记副本）"
+              echo "    要交给 silvae 管理：先把原文件备份到规则目录之外，再重跑 init"
+              if [ "$INIT_CHECK" = 1 ]; then red "✗ agent rules 不是 silvae 托管拷贝（普通 init 模式下这一项只提示、不算失败）"; FAIL=1; fi
+            else
+              yellow "! agent rules 是普通文件而不是软链（旧版渲染的拷贝或手工版本），不覆盖；这种安装方式不会随仓库更新"
+              echo "    要改为自动更新：先把原文件备份到规则目录之外，再重跑 init（路径换成你的实际路径）"
+              echo "    mv '${_rule_path}' '${HOME}/.config/silvae/silvae.md.bak' && '${HERE}/silvae' init"
+              if [ "$INIT_CHECK" = 1 ]; then red "✗ agent rules 没有走软链，升级不会自动传播（普通 init 模式下这一项只提示、不算失败）"; FAIL=1; fi
+            fi;;
+        esac
+        if [ "$SILVAE_WINDOWS" = 1 ]; then
+          dim "  提示：Windows(Git Bash) 下 agent-rule 为拷贝安装，git pull 后重跑 silvae init 刷新"
+        fi
+      else
+        # Codex / OpenCode：规则并入 AGENTS.md 追加式托管块
+        silvae_agents_md_install "$_rule_path" "$rule_src" "$INIT_CHECK"
+        case "$SILVAE_LINK_RESULT" in
+          fail) FAIL=1;;
+          plain) yellow "! ${_rule_path} 不是 silvae 托管块，保持不动";;
+        esac
+      fi
+    done
+    # ── 环境体检与引导（只提示，不计入 FAIL）──
+    if [ "$SILVAE_WINDOWS" = 1 ]; then
+      echo "✓ 运行环境: Windows + Git Bash（MSYS2）"
+      _ac="$(git config --get core.autocrlf 2>/dev/null || true)"
+      case "$_ac" in
+        input|false) echo "✓ core.autocrlf=${_ac}";;
+        true|"") yellow "! core.autocrlf=${_ac:-未设置} —— Windows 建议: git config --global core.autocrlf input（避免 worktree 换行差异）";;
+        *) yellow "! core.autocrlf=${_ac} —— 建议设为 input 或 false";;
+      esac
+      if [ "${#WORKTREE_DIR}" -gt 60 ]; then
+        yellow "! WORKTREE_DIR 较长（${#WORKTREE_DIR} 字符）—— Windows 默认 MAX_PATH=260，建议改用短目录（如 C:\\wt）"
+      fi
+    elif grep -qi microsoft /proc/version 2>/dev/null; then
+      echo "✓ 运行环境: WSL（按 Linux 方式使用；worker/工作区建议放 WSL 文件系统）"
+    fi
+    _rc="$HOME/.bashrc"
+    case "${SHELL:-}" in
+      *zsh*) [ "$SILVAE_WINDOWS" = 1 ] || _rc="$HOME/.zshrc";;
+    esac
+    if [ "$INIT_CHECK" = 0 ] || [ -d "$HOME/.local/bin" ]; then
+      case ":$PATH:" in
+        *":$HOME/.local/bin:"*|*":$HOME/.local/bin/:"*) echo "✓ ~/.local/bin 已在 PATH";;
+        *) yellow "! ~/.local/bin 不在 PATH —— 把下面这行加进 ${_rc} 后重开终端："
+           echo "    export PATH=\"\$HOME/.local/bin:\$PATH\"";;
+      esac
+    fi
+    if [ "$SILVAE_WINDOWS" = 1 ]; then
+      dim "  Windows 使用说明见 README「Windows（Git Bash）」一节"
+    fi
+    if [ -f "$HOME/.config/silvae/RULE.md" ] || [ -f "$HERE/RULE.md" ]; then echo "✓ RULE.md 已就位"; else yellow "! 可选：创建 RULE.md 定制命名规范/部署惯例（骨架见 README；不存在则 skill 独立成立）"; fi
+    if [ -n "${SILVAE_POLICY_FILE:-}" ] && [ -f "${SILVAE_POLICY_FILE}" ]; then echo "✓ 客户策略已就位: ${SILVAE_POLICY_FILE}"; else yellow "! 可选：客户交付流程需 policies.sh（见 README；未配置 = 不启用客户流程）"; fi
+    hr
+    if [ "$FAIL" = 1 ]; then red "初始化存在缺失项（见上，可修复后重跑）"; exit 1; fi
+    if [ "$INIT_CHECK" = 1 ]; then green "体检完成（未写入；缺失项见上）"; else green "初始化完成"; fi
+    exit 0
+    ;;
+  help|-h|--help|"") usage;;
+  *) echo "未知子命令: $cmd" >&2; usage; exit 1;;
+esac

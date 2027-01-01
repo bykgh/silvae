@@ -1,0 +1,5 @@
+# 统一换行符：避免 Windows 上 core.autocrlf=true 把 shell 脚本检出成 CRLF（shebang 带 \r 会跑不起来）
+* text=auto
+*.sh text eol=lf
+silvae text eol=lf
+*.md text eol=lf
